@@ -121,8 +121,20 @@ func main() {
 	smbDomain := flag.String("smb-domain", "", "domain or workgroup for the SMB login")
 	authUser := flag.String("auth-user", "",
 		"user name for the login page; with auth-password in the settings file, it turns authentication on")
-	ldapURL := flag.String("ldap-url", "", "LDAPS directory URL")
-	ldapBaseDN := flag.String("ldap-base-dn", "", "directory base DN")
+	var directory directoryOptions
+	flag.StringVar(&directory.LDAP.URL, "ldap-url", "", "LDAPS directory URL")
+	flag.StringVar(&directory.LDAP.BaseDN, "ldap-base-dn", "", "directory base DN")
+	flag.StringVar(&directory.LDAP.BindDN, "ldap-bind-dn", "", "directory search DN")
+	flag.StringVar(&directory.Groups.Users, "auth-users-group", "scanner-users",
+		"directory group allowed to scan and download")
+	flag.StringVar(&directory.Groups.Admins, "auth-admin-group", "scanner-admin",
+		"directory group allowed to manage app users")
+	flag.StringVar(&directory.UsersFile, "users-file", ".escan-users.json",
+		"private file for directory user profiles")
+	flag.StringVar(&directory.OIDC.Issuer, "oidc-issuer", "", "OIDC issuer URL")
+	flag.StringVar(&directory.OIDC.ClientID, "oidc-client-id", "", "OIDC client ID")
+	flag.StringVar(&directory.OIDC.RedirectURL, "oidc-redirect-url", "",
+		"HTTPS callback URL ending in /auth/callback")
 	secureCookies := flag.Bool("auth-secure-cookies", false,
 		"require HTTPS for authentication cookies")
 	authTTL := flag.Duration("auth-ttl", defaultAuthTTL,
@@ -150,6 +162,8 @@ func main() {
 		smbPassword = cfg.get("smb-password")
 		authPassword = cfg.get("auth-password")
 		jwtSecret = cfg.get("jwt-secret")
+		directory.LDAP.BindPassword = cfg.get("ldap-bind-password")
+		directory.OIDC.ClientSecret = cfg.get("oidc-client-secret")
 	}
 
 	// Before anything scans: a stored calibration replaces the built-in plane
@@ -170,28 +184,25 @@ func main() {
 			"(run \"escan calibrate\" to measure this unit)", *calibrationPath)
 	}
 
-	var guard *auth
-	if *ldapURL != "" || *ldapBaseDN != "" {
-		if authPassword != "" {
-			log.Fatal("auth-password must be unset with LDAP authentication")
-		}
-		guard, err = newLDAPAuth(*authUser, *ldapURL, *ldapBaseDN,
-			jwtSecret, *authTTL, *authRefreshTTL)
-	} else {
-		guard, err = newAuth(*authUser, authPassword, jwtSecret,
-			*authTTL, *authRefreshTTL)
-	}
-	if guard != nil {
-		guard.secureCookies = *secureCookies
-	}
+	guard, err := newLoginAuth(directory, *authUser, authPassword, jwtSecret,
+		*authTTL, *authRefreshTTL)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if guard != nil {
+		guard.secureCookies = *secureCookies || guard.oidc != nil
 	}
 
 	dest, err := openStore(*smbAddress, *smbUser, smbPassword, *smbDomain, *out)
 	if err != nil {
 		log.Fatal(err)
 	}
+	if guard != nil && guard.users != nil {
+		if err := validateProfileLocation(dest, guard.users.path); err != nil {
+			log.Fatal(err)
+		}
+	}
+
 	sub, err := fs.Sub(webFS, "web")
 	if err != nil {
 		log.Fatal(err)
@@ -226,12 +237,10 @@ func main() {
 	// browser quietly running the previous version's script after an upgrade.
 	mux.Handle("/", noCache(http.FileServer(http.FS(sub))))
 	if guard != nil {
-		// /login is the same file the static server would hand out at
-		// /login.html; naming it here keeps the address in the redirect, in the
-		// page and in openPaths identical.
-		mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFileFS(w, r, sub, "login.html")
-		})
+		mux.HandleFunc("/login", guard.handleLoginPage)
+		if guard.users != nil {
+			mux.HandleFunc("/users", guard.handleUsersPage)
+		}
 	}
 	// One table describes every endpoint and documents it; see routes.go.
 	s.api = s.routes(guard)
@@ -242,7 +251,7 @@ func main() {
 	var handler http.Handler = mux
 	if guard != nil {
 		handler = guard.guard(mux)
-		log.Printf("authentication is on; log in as %s", *authUser)
+		log.Printf("authentication is on")
 	} else {
 		log.Printf("WARNING: no auth-user/auth-password configured: anything that can " +
 			"reach this address can scan and can download every scan in the output location")

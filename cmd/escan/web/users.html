@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scanner users</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/base.css">
+<style>
+  .wrap { max-width:1000px; }
+  .table-scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; text-align:left; }
+  th, td { padding:12px; border-bottom:1px solid var(--hair); }
+  button { min-height:44px; }
+  button:focus-visible, a:focus-visible {
+    outline:2px solid var(--ink); outline-offset:2px;
+  }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <header class="cut">
+    <h1>Scanner users</h1>
+    <p><a href="/">Back to scanner</a></p>
+    <p>Groups and roles come from authentik at sign-in.
+       Blocking here denies access on the next request. Scans are shared.</p>
+  </header>
+  <p id="message" role="status" aria-live="polite"></p>
+  <div class="panel table-scroll" tabindex="0" role="region"
+       aria-label="Saved directory profiles">
+    <table>
+      <caption>Saved directory profiles</caption>
+      <thead><tr><th scope="col">User</th><th scope="col">Role</th>
+        <th scope="col">Groups</th><th scope="col">Last login</th>
+        <th scope="col">Access</th></tr></thead>
+      <tbody id="users"></tbody>
+    </table>
+  </div>
+</main>
+<script>
+'use strict';
+const table = document.getElementById('users');
+const message = document.getElementById('message');
+async function load() {
+  try {
+    const [mine, response] = await Promise.all([
+      fetch('/api/me'), fetch('/api/users'),
+    ]);
+    if (response.status === 401) { location.replace('/login'); return; }
+    if (!mine.ok || !response.ok) throw new Error('Cannot load users');
+    const me = await mine.json();
+    const users = await response.json();
+    table.replaceChildren();
+    for (const user of users) {
+      const row = table.insertRow();
+      const last = new Date(user.lastLogin).toLocaleString();
+      for (const text of [user.username, user.role,
+                         (user.groups || []).join(', '), last]) {
+        row.insertCell().textContent = text;
+      }
+      const cell = row.insertCell();
+      cell.append(document.createTextNode(user.disabled ? 'Blocked ' : 'Active '));
+      if (user.username === me.username) continue;
+      const button = document.createElement('button');
+      button.textContent = user.disabled ? 'Unblock' : 'Block';
+      button.setAttribute('aria-label', `${button.textContent} ${user.username}`);
+      button.addEventListener('click', () => update(user, button));
+      cell.append(button);
+    }
+  } catch (error) { message.textContent = error.message; }
+}
+async function update(user, button) {
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/users/' + encodeURIComponent(user.username), {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({disabled:!user.disabled}),
+    });
+    if (!response.ok) throw new Error('Cannot update user');
+    message.textContent = `${user.username} ${user.disabled ? 'unblocked' : 'blocked'}.`;
+    await load();
+  } catch (error) { message.textContent = error.message; }
+  finally { button.disabled = false; }
+}
+load();
+</script>
+</body>
+</html>

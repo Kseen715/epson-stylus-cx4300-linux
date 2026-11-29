@@ -641,3 +641,9 @@ el('btnLogout').addEventListener('click', async () => {
 refreshViewButtons();
 refreshStatus();
 connect();
+
+fetch('/api/me').then(async (response) => {
+  if (!response.ok) return;
+  const user = await response.json();
+  el('usersLink').hidden = user.role !== 'admin';
+}).catch(() => {});

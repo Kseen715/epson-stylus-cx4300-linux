@@ -409,30 +409,73 @@ architecture `install.sh` builds it from source, and skips it if no C compiler
 is available. It is Linux-only - on Windows the same applications reach the
 scanner through Epson's own WIA driver.
 
-### LDAPS directory login
+### LDAP, OIDC and saved users
 
-Use Go 1.26.11 (the pinned toolchain) to build. The existing single allowed
-account can authenticate against authentik's LDAP outpost instead of a
-local password:
+Build with Go 1.26.11 or newer. Standalone local authentication still uses
+`auth-user` and `auth-password`. For directory users, remove those settings
+and configure group-based LDAPS and/or OIDC in the private settings file:
 
 ```ini
-auth-user = kseen
 ldap-url = ldaps://auth.example.com:636
 ldap-base-dn = dc=example,dc=com
+ldap-bind-dn = cn=scanner-ldap,ou=users,dc=example,dc=com
+ldap-bind-password = <directory search password>
+auth-users-group = scanner-users
+auth-admin-group = scanner-admin
+users-file = /var/lib/escan/users.json
+out = /var/lib/escan/scans
 auth-secure-cookies = true
 auth-ttl = 15m
 auth-refresh-ttl = 8h
+
+oidc-issuer = https://auth.example.com/application/o/scanner/
+oidc-client-id = scanner
+oidc-client-secret = <confidential client secret>
+oidc-redirect-url = https://scan.example.com/auth/callback
 ```
 
-Remove `auth-password` when using LDAP. The user binds as
-`cn=<auth-user>,ou=users,<ldap-base-dn>`; no service password is needed.
-Other usernames, blank passwords, invalid TLS certificates and directory
-outages are refused. Use HTTPS at the reverse proxy and a loopback `addr`.
-The app's login tokens continue to work until expiry even after a directory
-password or account change; restart the service to invalidate them now
-when `jwt-secret` is unset. This is password login, not OIDC or browser SSO.
+The bind account needs permission to search directory users. LDAP escapes
+usernames, checks full group DNs in `memberOf`, then verifies the password
+by binding as the found user. Members of `scanner-users` can use the shared
+scanner and downloads; `scanner-admin` also manages saved app profiles.
+The administrator group is accepted directly, even when LDAP does not
+expand its parent group. Missing membership or invalid TLS denies login.
 
-Directory integration tests accept `ESCAN_TEST_LDAP_URL`,
-`ESCAN_TEST_BASE_DN`, `ESCAN_TEST_USER` and `ESCAN_TEST_PASSWORD` from the
-environment. Use a disposable directory user, then run
-`go test ./cmd/escan -run TestLDAPDirectoryLogin`.
+Configure a confidential authorization-code OIDC provider with a strict
+callback URI, signing key and `openid profile email` scopes. ID tokens
+must include `preferred_username` and `groups`. The sign-in button uses
+PKCE, state and nonce; issuer, audience, signature and expiration are
+verified. Discovery, JWKS and provider endpoints must use HTTPS. Both
+providers must represent the same directory realm: their canonical
+usernames key the shared local profiles. Leave all OIDC settings unset to
+use LDAP alone; leave all LDAP settings unset to use OIDC alone.
+
+Profiles contain username, name, email, relevant groups, role, last login
+and a local block. They are saved atomically in one private JSON file for
+the single scanner process, never with passwords or provider tokens. A
+corrupt or publicly readable file stops startup. Keep the file outside
+local scan output, or use a dot-prefixed filename (the default is
+`.escan-users.json`) so downloads cannot expose it. Back it up before
+restoring the app; Ansible does not overwrite it.
+
+Administrators get **Manage users** at `/users`; they can list and
+block/unblock saved profiles, but cannot block themselves or grant roles.
+Manage group membership in the directory. Both login methods update the
+same profile and preserve a local block. Blocks and saved-role changes
+apply on the next request; work already running is not interrupted.
+Directory membership changes require login again within the configured
+absolute refresh lifetime. Refreshing never extends that deadline.
+
+Restarting without a fixed `jwt-secret` invalidates scanner sessions.
+Sign-out clears scanner cookies; end the authentik session separately to
+sign out of SSO. Secure cookies require HTTPS. Unsafe cross-origin browser
+requests are rejected by Go's native CSRF protection.
+
+Tests: `go test ./...`, `go vet ./...`, `go test -race ./cmd/escan`.
+The live LDAP test additionally accepts `ESCAN_TEST_LDAP_URL`,
+`ESCAN_TEST_BASE_DN`, `ESCAN_TEST_BIND_DN`, `ESCAN_TEST_BIND_PASSWORD`,
+`ESCAN_TEST_GROUP`, `ESCAN_TEST_ADMIN_GROUP`, `ESCAN_TEST_USER`,
+`ESCAN_TEST_PASSWORD`, and `ESCAN_TEST_OUTSIDER` (a valid nonmember account
+with the same disposable test password). Pass secrets through the
+environment, never command-line arguments, then run
+`go test ./cmd/escan -run TestLDAPDirectoryLogin` and remove the fixtures.

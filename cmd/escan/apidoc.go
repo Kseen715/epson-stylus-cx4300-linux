@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // The HTTP surface describes itself. A route carries both what the mux needs to
@@ -247,6 +248,9 @@ func responses(rt route, defs map[string]any) map[string]any {
 // meets in defs and referring to it by name. Everything the document says about
 // a body comes from here, so it says what the handler will actually accept.
 func schemaOf(t reflect.Type, defs map[string]any) map[string]any {
+	if t == reflect.TypeFor[time.Time]() {
+		return map[string]any{"type": "string", "format": "date-time"}
+	}
 	switch t.Kind() {
 	case reflect.Pointer:
 		// A nil pointer encodes as null, and the pages do rely on that - a nil

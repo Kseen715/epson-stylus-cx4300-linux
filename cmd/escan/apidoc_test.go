@@ -228,3 +228,14 @@ func TestServesSpecAndDocs(t *testing.T) {
 		t.Error("the docs page does not fetch the document it renders")
 	}
 }
+
+func TestProfileLastLoginSchemaMatchesJSON(t *testing.T) {
+	defs := map[string]any{}
+	schemaOf(reflect.TypeOf(userProfile{}), defs)
+	profile := defs["userProfile"].(map[string]any)
+	properties := profile["properties"].(map[string]any)
+	lastLogin := properties["lastLogin"].(map[string]any)
+	if lastLogin["type"] != "string" || lastLogin["format"] != "date-time" {
+		t.Fatal("profile timestamps must document their JSON string format")
+	}
+}

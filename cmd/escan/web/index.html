@@ -8,6 +8,13 @@
 <link rel="stylesheet" href="base.css">
 <style>
   /* Only what belongs to this page; the chrome is in base.css. */
+  header { display:flex; align-items:center; flex-wrap:wrap; gap:16px; }
+  .header-info { flex:1 1 280px; min-width:0; }
+  .header-actions {
+    display:flex; align-items:center; gap:12px; margin-left:auto;
+  }
+  .header-actions a { display:inline-flex; align-items:center; }
+  .header-actions a, .header-actions button { min-height:44px; }
   #status {
     color: var(--ink-2); font-size: 12px; margin: 0; word-break: break-word;
     font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
@@ -57,13 +64,17 @@
 <body>
 <div class="wrap">
   <header class="cut">
-    <h1>Epson Stylus CX4300 - Scanner</h1>
-    <p id="status">connecting&hellip;</p>
-    <!-- Whether this page is receiving the shared state; every device that has
-         it open sees the same scan, progress and crop. -->
-    <p id="conn" class="mono muted" style="font-size:11px;margin:4px 0 0">connecting&hellip;</p>
-    <!-- Only shown once /api/status says this server asks for a login. -->
-    <button id="btnLogout" hidden style="margin-top:10px">Sign out</button>
+    <div class="header-info">
+      <h1>Epson Stylus CX4300 - Scanner</h1>
+      <p id="status">connecting&hellip;</p>
+      <!-- Every device sees the same scan, progress and crop. -->
+      <p id="conn" class="mono muted"
+         style="font-size:11px;margin:4px 0 0">connecting&hellip;</p>
+    </div>
+    <div class="header-actions">
+      <a id="usersLink" href="/users" hidden>Manage users</a>
+      <button id="btnLogout" hidden>Sign out</button>
+    </div>
   </header>
 
   <div id="warning" class="warn" hidden></div>

@@ -41,8 +41,10 @@ const (
 type auth struct {
 	user          string
 	pass          string
-	ldapURL       string
-	ldapBaseDN    string
+	ldap          *ldapSettings
+	oidc          *oidcLogin
+	users         *userStore
+	groups        groupRules
 	secureCookies bool
 	secret        []byte
 	ttl           time.Duration
@@ -63,6 +65,15 @@ func newAuth(user, pass, secretHex string, ttl, refreshTTL time.Duration) (*auth
 	if user == "" || pass == "" {
 		return nil, errors.New("auth-user and auth-password must both be set, or neither")
 	}
+	a, err := newTokenAuth(secretHex, ttl, refreshTTL)
+	if err != nil {
+		return nil, err
+	}
+	a.user, a.pass = user, pass
+	return a, nil
+}
+
+func newTokenAuth(secretHex string, ttl, refreshTTL time.Duration) (*auth, error) {
 	if ttl <= 0 {
 		return nil, fmt.Errorf("auth-ttl must be positive, got %s", ttl)
 	}
@@ -85,7 +96,7 @@ func newAuth(user, pass, secretHex string, ttl, refreshTTL time.Duration) (*auth
 		}
 		secret = b
 	}
-	return &auth{user: user, pass: pass, secret: secret, ttl: ttl, refreshTTL: refreshTTL}, nil
+	return &auth{secret: secret, ttl: ttl, refreshTTL: refreshTTL}, nil
 }
 
 type claims struct {
@@ -126,39 +137,50 @@ func (a *auth) mint(kind string, ttl time.Duration, now time.Time) (string, erro
 // against the configured user: changing auth-user invalidates tokens that named
 // the old one.
 func (a *auth) verify(token, kind string, now time.Time) error {
+	_, err := a.readClaims(token, kind, now)
+	return err
+}
+
+// Keep signature, lifetime and live-user checks on one verification path.
+func (a *auth) readClaims(token, kind string, now time.Time) (claims, error) {
 	head, rest, ok := strings.Cut(token, ".")
 	if !ok {
-		return errors.New("malformed token")
+		return claims{}, errors.New("malformed token")
 	}
 	body, sig, ok := strings.Cut(rest, ".")
 	if !ok {
-		return errors.New("malformed token")
+		return claims{}, errors.New("malformed token")
 	}
 	got, err := base64.RawURLEncoding.DecodeString(sig)
 	if err != nil {
-		return errors.New("malformed token")
+		return claims{}, errors.New("malformed token")
 	}
 	if !hmac.Equal(got, a.sign(head+"."+body)) {
-		return errors.New("bad signature")
+		return claims{}, errors.New("bad signature")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(body)
 	if err != nil {
-		return errors.New("malformed token")
+		return claims{}, errors.New("malformed token")
 	}
 	var c claims
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return errors.New("malformed token")
+		return claims{}, errors.New("malformed token")
 	}
-	if c.Sub != a.user {
-		return errors.New("token is for another user")
+	if a.users == nil && c.Sub != a.user {
+		return claims{}, errors.New("token is for another user")
 	}
 	if c.Kind != kind {
-		return fmt.Errorf("token is a %s token, want %s", c.Kind, kind)
+		return claims{}, fmt.Errorf("token is a %s token, want %s", c.Kind, kind)
 	}
 	if c.Exp <= now.Unix() {
-		return errors.New("token has expired")
+		return claims{}, errors.New("token has expired")
 	}
-	return nil
+	if a.users != nil {
+		if _, err := a.users.get(c.Sub); err != nil {
+			return claims{}, err
+		}
+	}
+	return c, nil
 }
 
 // setTokens issues a fresh pair and puts both in cookies. The access token is
@@ -178,32 +200,20 @@ func (a *auth) setTokens(w http.ResponseWriter, now time.Time) (access, refresh 
 	return access, refresh, nil
 }
 
-// renewTokens is called only after verifying the refresh token. Directory
-// sessions keep their original deadline so disable/password changes take effect.
+// Directory refreshes retain their subject and original login deadline.
 func (a *auth) renewTokens(w http.ResponseWriter, token string,
 	now time.Time) (string, string, error) {
-	if a.ldapURL == "" {
-		return a.setTokens(w, now)
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return "", "", errors.New("malformed token")
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	c, err := a.readClaims(token, refreshKind, now)
 	if err != nil {
 		return "", "", err
 	}
-	var c claims
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return "", "", err
-	}
-	remaining := time.Unix(c.Exp, 0).Sub(now)
-	if remaining <= 0 {
-		return "", "", errors.New("token has expired")
-	}
 	renewed := *a
-	renewed.refreshTTL = remaining
-	renewed.ttl = min(a.ttl, remaining)
+	renewed.user = c.Sub
+	if a.users != nil || a.ldap != nil || a.oidc != nil {
+		remaining := time.Unix(c.Exp, 0).Sub(now)
+		renewed.refreshTTL = remaining
+		renewed.ttl = min(a.ttl, remaining)
+	}
 	return renewed.setTokens(w, now)
 }
 
@@ -240,8 +250,8 @@ func tokenFrom(r *http.Request, cookie string) string {
 }
 
 type loginRequest struct {
-	User     string `json:"user" doc:"the configured auth-user"`
-	Password string `json:"password" doc:"the configured auth-password"`
+	User     string `json:"user" doc:"directory username or configured local account"`
+	Password string `json:"password" doc:"account password"`
 }
 
 // tokenResponse is what a login or a refresh hands back. A browser uses the
@@ -262,12 +272,21 @@ func (a *auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "malformed request"})
 		return
 	}
-	if !a.checkPassword(req.User, req.Password) {
+	profile, err := a.authenticate(req.User, req.Password)
+	if err != nil {
 		time.Sleep(loginDelay)
 		writeJSON(w, http.StatusUnauthorized, errorResponse{Error: "wrong user name or password"})
 		return
 	}
-	access, refresh, err := a.setTokens(w, time.Now())
+	if a.users != nil {
+		if err := a.users.login(profile); err != nil {
+			http.Error(w, "Account unavailable", http.StatusForbidden)
+			return
+		}
+	}
+	session := *a
+	session.user = profile.Username
+	access, refresh, err := session.setTokens(w, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -321,11 +340,13 @@ func (a *auth) handleLogout(w http.ResponseWriter, r *http.Request) {
 // openPaths are reachable without a token: the login page, the endpoint it
 // posts to, and the icon the browser fetches for it.
 var openPaths = map[string]bool{
-	"/login":       true,
-	"/api/login":   true,
-	"/api/logout":  true,
-	"/api/refresh": true,
-	"/favicon.svg": true,
+	"/login":         true,
+	"/api/login":     true,
+	"/api/logout":    true,
+	"/api/refresh":   true,
+	"/favicon.svg":   true,
+	"/auth/oidc":     true,
+	"/auth/callback": true,
 }
 
 // guard rejects anything without a valid access token, first giving a valid
@@ -334,20 +355,13 @@ var openPaths = map[string]bool{
 // cannot be renewed gets 401 and JSON, so a stale page can notice and send the
 // user back to the login form; a page request is redirected there directly.
 func (a *auth) guard(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if openPaths[r.URL.Path] {
 			next.ServeHTTP(w, r)
 			return
 		}
-		now := time.Now()
-		err := a.verify(tokenFrom(r, sessionCookie), accessKind, now)
-		if err != nil {
-			if rerr := a.verify(tokenFrom(r, refreshCookie), refreshKind, now); rerr == nil {
-				if _, _, merr := a.renewTokens(w, tokenFrom(r, refreshCookie), now); merr == nil {
-					err = nil
-				}
-			}
-		}
+		ctx, err := a.requestUser(w, r)
 		if err != nil {
 			if strings.HasPrefix(r.URL.Path, "/api/") {
 				writeJSON(w, http.StatusUnauthorized, errorResponse{Error: err.Error()})
@@ -356,6 +370,6 @@ func (a *auth) guard(next http.Handler) http.Handler {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
-		next.ServeHTTP(w, r)
-	})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	}))
 }

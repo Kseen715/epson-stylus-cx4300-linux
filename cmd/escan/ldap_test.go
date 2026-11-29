@@ -6,60 +6,102 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-ldap/ldap/v3"
 )
 
+func testLDAPSettings() ldapSettings {
+	return ldapSettings{URL: "ldaps://auth.example:636", BaseDN: "dc=example",
+		BindDN: "cn=scanner-bind,ou=users,dc=example", BindPassword: "fixture"}
+}
+
+func testGroupRules() groupRules {
+	return groupRules{Users: "scanner-users", Admins: "scanner-admin"}
+}
+
 func TestLDAPConfigurationFailsClosed(t *testing.T) {
-	for _, url := range []string{
-		"ldap://auth.example:389", "https://auth.example", "ldaps://",
-		"ldaps://auth.example/path",
-	} {
-		if _, err := newLDAPAuth("you", url, "dc=example", "",
+	settings := testLDAPSettings()
+	for _, address := range []string{"ldap://auth.example:389",
+		"https://auth.example", "ldaps://", "ldaps://auth.example/path"} {
+		settings.URL = address
+		if _, err := newLDAPAuth(settings, testGroupRules(), "",
 			time.Minute, time.Hour); err == nil {
-			t.Errorf("accepted unsafe LDAP URL %q", url)
+			t.Errorf("accepted %q", address)
 		}
 	}
-	if _, err := newLDAPAuth("", "ldaps://auth.example:636",
-		"dc=example", "", time.Minute, time.Hour); err == nil {
-		t.Fatal("accepted missing allowed user")
+	settings = testLDAPSettings()
+	settings.BindPassword = ""
+	if _, err := newLDAPAuth(settings, testGroupRules(), "",
+		time.Minute, time.Hour); err == nil {
+		t.Fatal("accepted missing bind secret")
 	}
-	a, err := newLDAPAuth("you", "ldaps://auth.example:636",
-		"dc=example", "", time.Minute, time.Hour)
+}
+
+func TestLDAPMembershipUsesFullGroupDN(t *testing.T) {
+	a, err := newLDAPAuth(testLDAPSettings(), testGroupRules(), "",
+		time.Minute, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, credentials := range [][2]string{{"other", "password"}, {"you", ""}} {
-		if a.checkPassword(credentials[0], credentials[1]) {
-			t.Fatal("accepted disallowed user or empty password")
+	for _, test := range []struct{ dn, role string }{
+		{"cn=scanner-users,ou=groups,dc=example", "user"},
+		{"CN=scanner-admin,OU=groups,DC=example", "admin"},
+		{"cn=scanner-admin,ou=groups,dc=other", ""},
+		{"malformed", ""},
+	} {
+		entry := ldap.NewEntry("cn=alice,ou=users,dc=example",
+			map[string][]string{"cn": {"alice"}, "memberOf": {test.dn}})
+		if got := a.ldapProfile(entry).Role; got != test.role {
+			t.Fatalf("%s produced role %q", test.dn, got)
 		}
 	}
 }
 
-// The integration runner supplies a disposable authentik user.
+// One directory fixture covers rejection and session issuance together.
 func TestLDAPDirectoryLogin(t *testing.T) {
 	address := os.Getenv("ESCAN_TEST_LDAP_URL")
 	if address == "" {
 		t.Skip("set ESCAN_TEST_LDAP_URL for directory integration")
 	}
-	user := os.Getenv("ESCAN_TEST_USER")
-	password := os.Getenv("ESCAN_TEST_PASSWORD")
-	a, err := newLDAPAuth(user, address, os.Getenv("ESCAN_TEST_BASE_DN"),
-		"", time.Minute, time.Hour)
+	settings := ldapSettings{
+		URL:          address,
+		BaseDN:       os.Getenv("ESCAN_TEST_BASE_DN"),
+		BindDN:       os.Getenv("ESCAN_TEST_BIND_DN"),
+		BindPassword: os.Getenv("ESCAN_TEST_BIND_PASSWORD"),
+	}
+	rules := groupRules{Users: os.Getenv("ESCAN_TEST_GROUP"),
+		Admins: os.Getenv("ESCAN_TEST_ADMIN_GROUP")}
+	a, err := newLDAPAuth(settings, rules, "", time.Minute, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.users, err = openUsers(filepath.Join(t.TempDir(), "users.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := os.Getenv("ESCAN_TEST_USER")
+	password := os.Getenv("ESCAN_TEST_PASSWORD")
+	for _, credentials := range [][2]string{
+		{user, password + "wrong"}, {user, ""}, {"*)(cn=*)", password},
+		{os.Getenv("ESCAN_TEST_OUTSIDER"), password},
+	} {
+		_, err := a.authenticate(credentials[0], credentials[1])
+		if err == nil {
+			t.Fatal("accepted invalid credentials or nonmember")
+		}
+	}
 	a.secureCookies = true
-	if !a.checkPassword(user, password) {
-		t.Fatal("directory rejected valid credentials")
-	}
-	if a.checkPassword(user, password+"wrong") {
-		t.Fatal("accepted wrong password")
-	}
-	request := httptest.NewRequest(http.MethodPost, "/api/login",
-		strings.NewReader(fmt.Sprintf(`{"user":%q,"password":%q}`,
-			user, password)))
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/login",
+		strings.NewReader(
+			fmt.Sprintf(`{"user":%q,"password":%q}`, user, password),
+		),
+	)
 	response := httptest.NewRecorder()
 	a.handleLogin(response, request)
 	if response.Code != http.StatusOK {
@@ -74,7 +116,7 @@ func checkDirectoryTokens(t *testing.T, a *auth,
 	for _, cookie := range response.Result().Cookies() {
 		if !cookie.Secure || !cookie.HttpOnly ||
 			cookie.SameSite != http.SameSiteStrictMode {
-			t.Fatal("unsafe authentication cookie")
+			t.Fatal("unsafe cookie")
 		}
 	}
 	var tokens tokenResponse
@@ -96,24 +138,30 @@ func checkDirectoryTokens(t *testing.T, a *auth,
 func TestLDAPRejectsUntrustedTLS(t *testing.T) {
 	srv := httptest.NewTLSServer(http.NotFoundHandler())
 	defer srv.Close()
-	a, err := newLDAPAuth("you", strings.Replace(srv.URL, "https://", "ldaps://", 1),
-		"dc=example", "", time.Minute, time.Hour)
+	settings := testLDAPSettings()
+	settings.URL = strings.Replace(srv.URL, "https://", "ldaps://", 1)
+	a, err := newLDAPAuth(
+		settings,
+		testGroupRules(),
+		"",
+		time.Minute,
+		time.Hour,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.checkPassword("you", "secret") {
+	if _, err := a.authenticate("you", "secret"); err == nil {
 		t.Fatal("trusted an unknown certificate")
 	}
 }
 
 func TestLDAPRefreshCannotExtendDirectorySession(t *testing.T) {
 	a := testAuth(t)
-	a.ldapURL = "ldaps://auth.example"
+	a.ldap = &ldapSettings{URL: "ldaps://auth.example"}
 	now := time.Now().Truncate(time.Second)
 	refresh, _ := a.mint(refreshKind, time.Hour, now)
-	later := now.Add(59 * time.Minute)
 	w := httptest.NewRecorder()
-	access, renewed, err := a.renewTokens(w, refresh, later)
+	access, renewed, err := a.renewTokens(w, refresh, now.Add(59*time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}

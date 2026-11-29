@@ -108,6 +108,13 @@ func (s *server) routes(guard *auth) []route {
 		},
 	}}
 
+ if guard != nil && guard.users != nil {
+  rt = append(rt,guard.userRoutes()...)
+ }
+ if guard != nil && guard.oidc != nil {
+  rt = append(rt,guard.oidcRoutes()...)
+ }
+
 	if guard != nil {
 		rt = append(rt, route{
 			Method: http.MethodPost, Pattern: "/api/login", Handler: guard.handleLogin,
