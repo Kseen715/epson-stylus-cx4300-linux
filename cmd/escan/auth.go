@@ -4,7 +4,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -15,10 +14,8 @@ import (
 	"time"
 )
 
-// Authentication is a single fixed account, kept in the settings file, and a
-// signed token proving a browser has already presented it. That is the whole
-// model: escan drives one scanner for one household, so there is nothing to
-// gain from user records, sessions held in memory, or a second factor.
+// Authentication uses a configured account, checked locally or over LDAPS.
+// Tokens retain that account as their subject.
 //
 // The tokens are standard HS256 JWTs, so the same credentials work for the page
 // and for a script using Authorization: Bearer.
@@ -42,11 +39,14 @@ const (
 )
 
 type auth struct {
-	user       string
-	pass       string
-	secret     []byte
-	ttl        time.Duration
-	refreshTTL time.Duration
+	user          string
+	pass          string
+	ldapURL       string
+	ldapBaseDN    string
+	secureCookies bool
+	secret        []byte
+	ttl           time.Duration
+	refreshTTL    time.Duration
 }
 
 // newAuth builds the authenticator, or returns nil when no credentials are
@@ -178,6 +178,35 @@ func (a *auth) setTokens(w http.ResponseWriter, now time.Time) (access, refresh 
 	return access, refresh, nil
 }
 
+// renewTokens is called only after verifying the refresh token. Directory
+// sessions keep their original deadline so disable/password changes take effect.
+func (a *auth) renewTokens(w http.ResponseWriter, token string,
+	now time.Time) (string, string, error) {
+	if a.ldapURL == "" {
+		return a.setTokens(w, now)
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return "", "", errors.New("malformed token")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", "", err
+	}
+	var c claims
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return "", "", err
+	}
+	remaining := time.Unix(c.Exp, 0).Sub(now)
+	if remaining <= 0 {
+		return "", "", errors.New("token has expired")
+	}
+	renewed := *a
+	renewed.refreshTTL = remaining
+	renewed.ttl = min(a.ttl, remaining)
+	return renewed.setTokens(w, now)
+}
+
 func (a *auth) setCookie(w http.ResponseWriter, name, value string, ttl time.Duration) {
 	http.SetCookie(w, &http.Cookie{
 		Name:  name,
@@ -188,8 +217,8 @@ func (a *auth) setCookie(w http.ResponseWriter, name, value string, ttl time.Dur
 		// is what stands in for a CSRF token here.
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		// Secure is deliberately not set: escan is normally reached over plain
-		// HTTP on a LAN, and a Secure cookie would simply never be stored.
+		// Enable Secure when the service is behind HTTPS.
+		Secure: a.secureCookies,
 		MaxAge: int(ttl / time.Second),
 	})
 }
@@ -225,18 +254,15 @@ type tokenResponse struct {
 	RefreshExpiresIn int    `json:"refreshExpiresIn" doc:"seconds the refresh token is valid for"`
 }
 
-// handleLogin exchanges the configured credentials for a token. Both fields are
-// compared in constant time, and a wrong user and a wrong password are reported
-// identically, so a failure says nothing about which half was wrong.
+// handleLogin checks the allowed account locally or against the directory.
+// Authentication failures share the same response.
 func (a *auth) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "malformed request"})
 		return
 	}
-	userOK := subtle.ConstantTimeCompare([]byte(req.User), []byte(a.user))
-	passOK := subtle.ConstantTimeCompare([]byte(req.Password), []byte(a.pass))
-	if userOK&passOK != 1 {
+	if !a.checkPassword(req.User, req.Password) {
 		time.Sleep(loginDelay)
 		writeJSON(w, http.StatusUnauthorized, errorResponse{Error: "wrong user name or password"})
 		return
@@ -269,7 +295,7 @@ func (a *auth) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, errorResponse{Error: err.Error()})
 		return
 	}
-	access, refresh, err := a.setTokens(w, time.Now())
+	access, refresh, err := a.renewTokens(w, token, time.Now())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -317,7 +343,7 @@ func (a *auth) guard(next http.Handler) http.Handler {
 		err := a.verify(tokenFrom(r, sessionCookie), accessKind, now)
 		if err != nil {
 			if rerr := a.verify(tokenFrom(r, refreshCookie), refreshKind, now); rerr == nil {
-				if _, _, merr := a.setTokens(w, now); merr == nil {
+				if _, _, merr := a.renewTokens(w, tokenFrom(r, refreshCookie), now); merr == nil {
 					err = nil
 				}
 			}

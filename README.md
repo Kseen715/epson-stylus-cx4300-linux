@@ -408,3 +408,31 @@ architectures the build has a C compiler for (x86_64 and aarch64); on any other
 architecture `install.sh` builds it from source, and skips it if no C compiler
 is available. It is Linux-only - on Windows the same applications reach the
 scanner through Epson's own WIA driver.
+
+### LDAPS directory login
+
+Use Go 1.26.11 (the pinned toolchain) to build. The existing single allowed
+account can authenticate against authentik's LDAP outpost instead of a
+local password:
+
+```ini
+auth-user = kseen
+ldap-url = ldaps://auth.example.com:636
+ldap-base-dn = dc=example,dc=com
+auth-secure-cookies = true
+auth-ttl = 15m
+auth-refresh-ttl = 8h
+```
+
+Remove `auth-password` when using LDAP. The user binds as
+`cn=<auth-user>,ou=users,<ldap-base-dn>`; no service password is needed.
+Other usernames, blank passwords, invalid TLS certificates and directory
+outages are refused. Use HTTPS at the reverse proxy and a loopback `addr`.
+The app's login tokens continue to work until expiry even after a directory
+password or account change; restart the service to invalidate them now
+when `jwt-secret` is unset. This is password login, not OIDC or browser SSO.
+
+Directory integration tests accept `ESCAN_TEST_LDAP_URL`,
+`ESCAN_TEST_BASE_DN`, `ESCAN_TEST_USER` and `ESCAN_TEST_PASSWORD` from the
+environment. Use a disposable directory user, then run
+`go test ./cmd/escan -run TestLDAPDirectoryLogin`.

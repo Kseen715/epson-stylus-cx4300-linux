@@ -121,6 +121,10 @@ func main() {
 	smbDomain := flag.String("smb-domain", "", "domain or workgroup for the SMB login")
 	authUser := flag.String("auth-user", "",
 		"user name for the login page; with auth-password in the settings file, it turns authentication on")
+	ldapURL := flag.String("ldap-url", "", "LDAPS directory URL")
+	ldapBaseDN := flag.String("ldap-base-dn", "", "directory base DN")
+	secureCookies := flag.Bool("auth-secure-cookies", false,
+		"require HTTPS for authentication cookies")
 	authTTL := flag.Duration("auth-ttl", defaultAuthTTL,
 		"how long a login token is accepted for before it is renewed from the refresh token")
 	authRefreshTTL := flag.Duration("auth-refresh-ttl", defaultAuthRefreshTTL,
@@ -166,7 +170,20 @@ func main() {
 			"(run \"escan calibrate\" to measure this unit)", *calibrationPath)
 	}
 
-	guard, err := newAuth(*authUser, authPassword, jwtSecret, *authTTL, *authRefreshTTL)
+	var guard *auth
+	if *ldapURL != "" || *ldapBaseDN != "" {
+		if authPassword != "" {
+			log.Fatal("auth-password must be unset with LDAP authentication")
+		}
+		guard, err = newLDAPAuth(*authUser, *ldapURL, *ldapBaseDN,
+			jwtSecret, *authTTL, *authRefreshTTL)
+	} else {
+		guard, err = newAuth(*authUser, authPassword, jwtSecret,
+			*authTTL, *authRefreshTTL)
+	}
+	if guard != nil {
+		guard.secureCookies = *secureCookies
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
